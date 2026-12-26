@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>recall — find and reopen any Claude Code session</title>
+<meta name="description" content="recall: search every Claude Code session on your machine and reopen it, from any folder. One Python file, no dependencies.">
+<style>
+  :root { --bg:#fbfaf7; --fg:#1d1d1b; --dim:#77756f; --line:#e4e1da; --code:#f1efe9; --accent:#2f6f4f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#141413; --fg:#e8e6e1; --dim:#8d8a83; --line:#2a2926; --code:#1d1c1a; --accent:#7fc29b; }
+  }
+  * { box-sizing:border-box; }
+  html { -webkit-text-size-adjust:100%; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:15px/1.65 ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace; }
+  main { max-width:44rem; margin:0 auto; padding:3.5rem 1.25rem 5rem; }
+  h1 { font-size:1.6rem; margin:0; letter-spacing:-.02em; }
+  h2 { font-size:1rem; margin:3rem 0 .75rem; }
+  h2::before { content:"## "; color:var(--dim); }
+  h3 { font-size:.95rem; margin:1.75rem 0 .5rem; }
+  p, ul { margin:.6rem 0; }
+  ul { padding-left:1.2rem; }
+  a { color:var(--accent); text-underline-offset:3px; }
+  .tag { color:var(--dim); margin:.35rem 0 0; }
+  nav { margin:1.5rem 0 0; display:flex; flex-wrap:wrap; gap:.25rem 1.1rem; }
+  pre, code { background:var(--code); border-radius:4px; }
+  code { padding:.1em .35em; font-size:.92em; }
+  pre { padding:.85rem 1rem; overflow-x:auto; border:1px solid var(--line); line-height:1.5; }
+  pre code { padding:0; background:none; font-size:.9em; }
+  .nb { white-space:nowrap; }
+  .dim { color:var(--dim); }
+  .screen { color:var(--dim); line-height:1.25; font-size:.82em; border:none; background:none; padding:0; margin:2rem 0 1.25rem; }
+  .screen b { color:var(--accent); font-weight:normal; }
+  table { border-collapse:collapse; width:100%; margin:.5rem 0; font-size:.92em; }
+  td { padding:.35rem .5rem .35rem 0; border-bottom:1px solid var(--line); vertical-align:top; }
+  td:first-child { white-space:nowrap; width:1%; padding-right:1.5rem; }
+  kbd { font:inherit; border:1px solid var(--line); border-bottom-width:2px; border-radius:4px; padding:0 .3em; background:var(--code); }
+  footer { margin-top:4rem; padding-top:1rem; border-top:1px solid var(--line); color:var(--dim); font-size:.88em; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>recall</h1>
+<p class="tag">find and reopen any Claude Code session, from any folder.</p>
+
+<pre class="screen" aria-label="a sketch of the recall picker with two matching sessions"> ❯ feed
+ 2 in all folders
+<b>▌ Fix the RSS feed dates               2h ago</b>
+<b>▌</b> title
+  Weather station dashboard            1d ago
+  edited file
+
+ enter open   tab this folder/all   ^T read</pre>
+
+<p>Claude Code lists sessions by the folder they started in, so the one you want is easy to lose.
+recall searches all of them by title, by what was said and by which files were edited, then reopens
+the one you pick in the right folder. One Python file, no dependencies.</p>
+
+<nav>
+  <a href="#install">install</a>
+  <a href="#start">quick start</a>
+  <a href="#picker">picker</a>
+  <a href="#open">opening</a>
+  <a href="#web">web sessions</a>
+  <a href="#check">check and backup</a>
+  <a href="#commands">commands</a>
+  <a href="#files">files</a>
+  <a href="#license">license</a>
+  <a href="https://github.com/nothikemu/recall">source</a>
+</nav>
+
+<h2 id="install">install</h2>
+<p>You need Python 3.8 or newer and <a href="https://code.claude.com/docs">Claude Code</a>. Linux is the main target; macOS should work.</p>
+<pre><code>mkdir -p ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/nothikemu/recall/main/recall \
+  -o ~/.local/bin/recall
+chmod +x ~/.local/bin/recall</code></pre>
+<p>Or clone it and let it install itself. It tells you if <code>~/.local/bin</code> isn't on your <code>PATH</code> and how to add it:</p>
+<pre><code>git clone https://github.com/nothikemu/recall
+cd recall
+./recall install</code></pre>
+<p>To update, do the same again.</p>
+
+<h2 id="start">quick start</h2>
+<pre><code>recall</code></pre>
+<p>You get every session on this machine, newest first. Type a few words, press <kbd>Enter</kbd>, and you're back in it.</p>
+<ul>
+  <li><code>recall rss feed</code> opens the picker with a search already typed.</li>
+  <li><code>recall here</code> shows sessions that worked on the folder you're in, wherever they started.</li>
+  <li><code>recall last</code> reopens the most recent session, no picker.</li>
+</ul>
+<p>The first run reads every chat, so it can take a moment. After that, only chats that changed are read again.</p>
+
+<h2 id="picker">picker</h2>
+<table>
+  <tr><td>type</td><td>search</td></tr>
+  <tr><td>Up/Down</td><td>move (also ctrl+p / ctrl+n)</td></tr>
+  <tr><td>PageUp/Down</td><td>move a page</td></tr>
+  <tr><td>Enter</td><td>open the session</td></tr>
+  <tr><td>Tab</td><td>switch between this folder and all folders</td></tr>
+  <tr><td>ctrl+t</td><td>read the chat without opening it</td></tr>
+  <tr><td>ctrl+f</td><td>open a copy, leave the original alone</td></tr>
+  <tr><td>ctrl+y</td><td>print the command instead of running it</td></tr>
+  <tr><td>ctrl+w</td><td>delete a word</td></tr>
+  <tr><td>ctrl+u</td><td>clear the search</td></tr>
+  <tr><td>Esc</td><td>quit</td></tr>
+</table>
+<p>In a terminal at least 100 columns wide, a side panel shows where the session started, what it edited,
+any uncommitted work there, and the last few messages.</p>
+
+<h3>how search works</h3>
+<p>Every word has to match somewhere. Sessions that edited files in a project with that name come first, then titles,
+then folders and edited files, then words in the chat. The line under each title says why it matched.
+If nothing matches, recall tries the closest spelling: <code>wether</code> finds <code>weather</code>.</p>
+<p>A first word that is also a command, like <code>check</code> or <code>web</code>, runs the command.
+To search for one of those, run <code>recall</code> and type it in the picker.</p>
+
+<h2 id="open">opening a session</h2>
+<p>recall goes to the folder the session started in and runs <code class="nb">claude --resume</code>. If the session also edited
+other folders, Claude gets access to those too, up to four.</p>
+<pre><code>recall 3f9c1a20           <span class="dim"># open by id</span>
+recall last --fork        <span class="dim"># open a copy, keep the original</span>
+recall last --print       <span class="dim"># show the command, don't run it</span>
+recall last --no-dirs     <span class="dim"># skip access to the other folders</span></code></pre>
+<p>If the session changed in the last two minutes, it may still be open in another terminal, and two terminals on one
+session can lose messages. recall asks whether to open it anyway, fork a copy or quit.</p>
+
+<h2 id="web">web sessions</h2>
+<p>Commits made by Claude Code on the web can carry a <code>Claude-Session</code> link. recall looks for those links in
+the git repos under your home folder, so you can find a web session again and pull it into your terminal.</p>
+<pre><code>recall web                <span class="dim"># list them, pick one by number</span>
+recall web dark mode      <span class="dim"># only the ones that match</span>
+recall teleport &lt;link&gt;    <span class="dim"># pull one in by link or id</span></code></pre>
+<p>If no commit names the session, run <code>teleport</code> from inside a clone of its repo. Pulling the same session
+twice starts again from the web version, so recall warns you first.</p>
+
+<h2 id="check">check and backup</h2>
+<p>Claude Code deletes chats you haven't used for 30 days, unless you change <code>cleanupPeriodDays</code> in
+<code>~/.claude/settings.json</code>.</p>
+<pre><code>recall check              <span class="dim"># what could you lose?</span>
+recall backup             <span class="dim"># copy every chat now</span>
+recall backup on          <span class="dim"># and again every time recall runs</span>
+recall backup off</code></pre>
+<p><code>check</code> goes through the projects your sessions worked in and lists uncommitted files, unpushed commits,
+repos with no remote and folders that aren't in git. It also lists chats that will be deleted within a week.</p>
+<p>Backed-up chats stay in the picker after Claude Code deletes them. Open one and recall puts it back first.</p>
+
+<h2 id="commands">commands</h2>
+<table>
+  <tr><td>recall [words]</td><td>open the picker</td></tr>
+  <tr><td>recall here [words]</td><td>only sessions that worked on this folder</td></tr>
+  <tr><td>recall last</td><td>reopen the most recent session</td></tr>
+  <tr><td>recall &lt;id&gt;</td><td>open one session</td></tr>
+  <tr><td>recall list [words]</td><td>print matches; <code>-n 50</code> shows more than 20</td></tr>
+  <tr><td>recall show &lt;id&gt;</td><td>read a chat</td></tr>
+  <tr><td>recall web [words]</td><td>find web sessions</td></tr>
+  <tr><td>recall teleport &lt;id&gt;</td><td>pull a web session in</td></tr>
+  <tr><td>recall check</td><td>unsaved work and expiring chats</td></tr>
+  <tr><td>recall backup [on|off]</td><td>copy your chats</td></tr>
+  <tr><td>recall install</td><td>copy recall to <code>~/.local/bin</code></td></tr>
+  <tr><td>recall --help</td><td>the short version of this page</td></tr>
+</table>
+
+<h2 id="files">files</h2>
+<ul>
+  <li><code>~/.claude/projects</code> is where Claude Code keeps chats. recall only reads it, except when it restores a backup.</li>
+  <li><code>~/.cache/recall</code> is the search index. Safe to delete; it gets rebuilt.</li>
+  <li><code>~/.local/share/recall</code> holds your backups.</li>
+</ul>
+<p>The index and backups contain the text of your chats, in folders only your user can open. Nothing is uploaded.
+<code>CLAUDE_CONFIG_DIR</code>, <code>XDG_CACHE_HOME</code> and <code>XDG_DATA_HOME</code> are respected.</p>
+<p>To uninstall, delete <code>~/.local/bin/recall</code> and the last two folders.</p>
+<p>Bugs and ideas: <a href="https://github.com/nothikemu/recall/issues">issues</a>. Patches welcome.</p>
+
+<h2 id="license">license</h2>
+<p>MIT. Use it, fork it, ship it. See <a href="https://github.com/nothikemu/recall/blob/main/LICENSE">LICENSE</a>.</p>
+
+<footer>recall · MIT · one Python file, standard library only · not made by Anthropic · <a href="https://github.com/nothikemu/recall">github.com/nothikemu/recall</a></footer>
+
+</main>
+</body>
+</html>

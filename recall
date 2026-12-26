@@ -1,0 +1,886 @@
+#!/usr/bin/env python3
+"""recall: find and reopen any Claude Code session, from any folder.
+
+  recall                 browse every session on this machine
+  recall termnl          search titles, chats, folders and edited files
+  recall here            sessions that worked on this folder, wherever they started
+  recall last            reopen the most recent session
+  recall list [words]    print matches instead of opening the picker
+  recall show <id>       read a conversation without opening it
+  recall web [words]     web sessions found in your repos' commit history
+  recall teleport <id>   pull a web session into the terminal (id or URL)
+  recall check           uncommitted work, unpushed repos, chats about to expire
+  recall backup          save a copy of every chat (backup on|off = automatic)
+  recall install         put recall in ~/.local/bin
+
+Options for opening a session:
+  --fork       open a copy and leave the original alone
+  --print      print the command instead of running it
+  --no-dirs    don't give Claude access to the other folders the session edited
+
+Picker keys: type to search, Up/Down, Enter open, Tab this folder/all,
+             Ctrl-T read chat, Ctrl-F fork, Ctrl-Y print command, Esc quit
+"""
+import collections
+import curses
+import datetime as dt
+import difflib
+import functools
+import json
+import locale
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import textwrap
+import time
+import unicodedata
+from pathlib import Path
+
+VERSION = "1.0"
+SCHEMA = 1
+HOME = Path.home()
+CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
+PROJECTS = CLAUDE / "projects"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "recall"
+DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "recall"
+BACKUP = DATA / "backup"
+AUTO = DATA / "auto-backup"
+TELEPORTS = DATA / "teleports.json"
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+CLOUD_ID = re.compile(r"\b(?:session|cse)_[A-Za-z0-9]{10,}\b")
+SKIP_DIRS = {"node_modules", "target", "venv", "dist", "build", "__pycache__"}
+NOISE = ("<command-", "<local-command", "<system-reminder", "<task-notification",
+         "Caveat:", "[Request interrupted")
+
+
+# ---------- small helpers ----------
+
+def die(msg):
+    sys.exit(f"recall: {msg}")
+
+
+def clean(s):
+    """Drop control characters so chat text can't send escapes to the terminal."""
+    return "".join(c if c in "\n\t" or unicodedata.category(c)[0] != "C" else " " for c in s)
+
+
+def one_line(s):
+    return " ".join(clean(s).split())
+
+
+def tilde(p):
+    p = str(p)
+    h = str(HOME)
+    return "~" + p[len(h):] if p == h or p.startswith(h + "/") else p
+
+
+def ago(ts):
+    s = max(0, time.time() - ts)
+    for size, unit in ((86400 * 365, "y"), (86400 * 30, "mo"), (86400, "d"), (3600, "h"), (60, "m")):
+        if s >= size:
+            return f"{int(s // size)}{unit} ago"
+    return "now"
+
+
+def within(path, folder):
+    path, folder = str(path), str(folder)
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+
+
+def width(s):
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1
+               for c in s)
+
+
+def fit(s, n):
+    """Cut or pad to exactly n terminal columns."""
+    if n <= 0:
+        return ""
+    if width(s) > n:
+        out, w = "", 0
+        for c in s:
+            cw = width(c)
+            if w + cw > n - 1:
+                break
+            out, w = out + c, w + cw
+        s = out + "…"
+    return s + " " * (n - width(s))
+
+
+def ask(q, default=""):
+    if not sys.stdin.isatty():
+        return default
+    try:
+        return input(q).strip().lower() or default
+    except (EOFError, KeyboardInterrupt):
+        print()
+        sys.exit(130)
+
+
+def git(repo, *args):
+    try:
+        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
+                           errors="replace", timeout=20)
+        return r.stdout.rstrip("\n") if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+@functools.lru_cache(maxsize=None)
+def project_of(folder):
+    """The project a folder belongs to: its git root, else the folder just under home."""
+    p = Path(folder)
+    if within(p, CLAUDE) or within(p, "/tmp"):
+        return None
+    for q in (p, *p.parents):
+        if q == HOME or q == Path("/"):
+            break
+        if (q / ".git").exists():
+            return str(q)
+    if within(p, HOME) and p != HOME:
+        return str(HOME / p.relative_to(HOME).parts[0])
+    return None if p in (HOME, Path("/")) else str(p)
+
+
+# ---------- reading sessions ----------
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text") or "" for b in content
+                         if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def records(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue            # half-written last line, or a damaged one
+                if isinstance(o, dict):
+                    yield o
+    except OSError:
+        return
+
+
+def messages(path):
+    """(role, text) for what was said, without tool output and injected notes."""
+    for o in records(path):
+        role = o.get("type")
+        if role not in ("user", "assistant") or o.get("isMeta") or o.get("isSidechain"):
+            continue
+        msg = o.get("message")
+        t = text_of(msg.get("content") if isinstance(msg, dict) else None).strip()
+        if t and not (role == "user" and t.startswith(NOISE)):
+            yield ("summary" if o.get("isCompactSummary") else role), t
+
+
+def parse(path, extra):
+    s = dict(custom="", ai="", summary="", first="", last=0.0, branch="", compacted=False, turns=0)
+    cwds, edits, visits, prompts = collections.Counter(), collections.Counter(), collections.Counter(), []
+
+    def tools(o):
+        msg = o.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for b in content if isinstance(content, list) else ():
+            if not isinstance(b, dict) or b.get("type") != "tool_use":
+                continue
+            inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+            if b.get("name") in EDIT_TOOLS:
+                f = inp.get("file_path") or inp.get("notebook_path")
+                if isinstance(f, str) and f.startswith("/"):
+                    edits[f] += 1
+            elif b.get("name") == "Bash" and isinstance(inp.get("command"), str):
+                for m in re.finditer(r"(?:^|[;&|\n(]\s*)cd\s+([\"']?)([~/][^\s\"';&|)]*)\1", inp["command"]):
+                    visits[os.path.normpath(os.path.expanduser(m.group(2)))] += 1
+
+    for o in records(path):
+        kind = o.get("type")
+        for key, field in (("custom", "customTitle"), ("ai", "aiTitle")):
+            if isinstance(o.get(field), str):
+                s[key] = o[field]
+        if kind == "summary" and isinstance(o.get("summary"), str):
+            s["summary"] = o["summary"]
+        if o.get("subtype") == "compact_boundary" or o.get("isCompactSummary"):
+            s["compacted"] = True
+        if isinstance(o.get("cwd"), str):
+            cwds[o["cwd"]] += 1
+        if isinstance(o.get("gitBranch"), str):
+            s["branch"] = o["gitBranch"]
+        if isinstance(o.get("timestamp"), str) and kind in ("user", "assistant"):
+            try:
+                t = dt.datetime.fromisoformat(o["timestamp"].replace("Z", "+00:00")).timestamp()
+                s["last"] = max(s["last"], t)
+            except ValueError:
+                pass
+        if kind == "assistant":
+            tools(o)
+    for f in extra:                     # subagents' edits belong to the session too
+        for o in records(f):
+            tools(o)
+
+    for role, t in messages(path):
+        prompts.append(t)
+        if role == "user":
+            s["turns"] += 1
+            s["first"] = s["first"] or one_line(t)[:300]
+
+    # The folder it was started in is the one whose encoded name is the storage folder.
+    # cwd alone can mislead, because it follows Claude around when it runs cd.
+    enc = path.parent.name
+    start = next((c for c in cwds if re.sub(r"[^A-Za-z0-9]", "-", c) == enc), None)
+    s["start"] = start or next(iter(cwds), "")
+    s["edits"], s["visits"] = dict(edits), dict(visits + cwds)
+    return s, "\n".join(prompts)
+
+
+class Session:
+    def __init__(self, path, meta, text, saved):
+        self.path, self.id, self.text, self.saved = Path(path), Path(path).stem, text, saved
+        self.__dict__.update(meta)
+        self.title = one_line(self.custom or self.ai or self.summary or self.first) or "(no messages)"
+        self.edited = collections.Counter()
+        for f, n in self.edits.items():
+            p = project_of(os.path.dirname(f))
+            if p:
+                self.edited[p] += n
+        self.touched = {p for p in map(project_of, self.visits) if p} | set(self.edited)
+        folders = " ".join(tilde(p) for p in self.touched | {self.start})
+        self.meta_l = f"{self.title} {folders} {self.branch} {self.id}".lower()
+        self.files_l = " ".join(self.edits).lower()
+        self.text_l = text.lower()
+        self.why = ""
+
+    def folders(self):
+        """Edited projects, busiest first, then where it was started."""
+        out = [p for p, _ in self.edited.most_common()]
+        return out + [self.start] if self.start and self.start not in out else out
+
+    def works_on(self, folder):
+        return (any(within(p, folder) or within(folder, p) for p in self.edited)
+                or any(within(v, folder) for v in self.visits))
+
+    def score(self, terms):
+        total, why = 0.0, ""
+        for t in terms:
+            best = 0
+            hit = max((p for p in self.edited if t in os.path.basename(p).lower()),
+                      key=lambda p: self.edited[p], default=None)
+            if hit:
+                n = sum(1 for f in self.edits if within(f, hit))
+                best = 100 + min(self.edited[hit], 100) / 2
+                why = why or f"edited {n} file{'s' * (n != 1)} in {tilde(hit)}"
+            if t in self.title.lower():
+                best = max(best, 90)
+                why = why or "title"
+            if not best and t in self.meta_l:
+                best, why = 50, why or "folder"
+            if not best and t in self.files_l:
+                best, why = 40, why or "edited file"
+            if not best and t in self.text_l:
+                n = self.text_l.count(t)
+                best = 5 + min(n, 20)
+                why = why or f"mentioned {n}x"
+            if not best:
+                return 0, ""
+            total += best
+        return total, why
+
+
+def load(quiet=False):
+    """Every session, using a cache so only changed transcripts are read again."""
+    if AUTO.exists():
+        backup(quiet=True)
+    found = {}
+    for root, saved in ((PROJECTS, False), (BACKUP, True)):
+        for f in root.glob("*/*.jsonl"):
+            found.setdefault(f"{f.parent.name}/{f.stem}", (f, saved))
+    if not found:
+        die(f"no Claude Code sessions in {tilde(PROJECTS)}")
+    CACHE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    dbfile = CACHE / "index.db"
+
+    def connect():
+        db = sqlite3.connect(dbfile, timeout=10)
+        os.chmod(dbfile, 0o600)
+        if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA:
+            db.execute("DROP TABLE IF EXISTS s")
+            db.execute(f"PRAGMA user_version={SCHEMA}")
+        db.execute("CREATE TABLE IF NOT EXISTS s(path TEXT PRIMARY KEY, sig TEXT, meta TEXT, text TEXT)")
+        return db
+    try:
+        db = connect()
+        cached = {r[0]: r[1:] for r in db.execute("SELECT path,sig,meta,text FROM s")}
+    except sqlite3.DatabaseError:       # damaged cache: it only holds derived data
+        dbfile.unlink(missing_ok=True)
+        db, cached = connect(), {}
+
+    out, keep = [], set()
+    show = not quiet and sys.stderr.isatty()
+    for i, (f, saved) in enumerate(found.values()):
+        try:
+            extra = sorted((f.parent / f.stem).rglob("*.jsonl"))
+            st = [os.stat(x) for x in (f, *extra)]
+        except OSError:
+            continue
+        sig = f"{len(st)}:{sum(x.st_size for x in st)}:{max(x.st_mtime_ns for x in st)}"
+        key = str(f)
+        keep.add(key)
+        if key in cached and cached[key][0] == sig:
+            meta, text = json.loads(cached[key][1]), cached[key][2]
+        else:
+            if show:
+                print(f"\rreading sessions {i + 1}/{len(found)}", end="", file=sys.stderr)
+            meta, text = parse(f, extra)
+            meta["last"] = meta["last"] or st[0].st_mtime
+            db.execute("REPLACE INTO s VALUES(?,?,?,?)", (key, sig, json.dumps(meta), text.encode(
+                "utf-8", "replace").decode()))
+        if meta["turns"] or meta["edits"]:
+            out.append(Session(f, meta, text, saved))
+    db.executemany("DELETE FROM s WHERE path=?", [(k,) for k in cached if k not in keep])
+    db.commit()
+    db.close()
+    if show:
+        print("\r\033[K", end="", file=sys.stderr)
+    return sorted(out, key=lambda s: -s.last)
+
+
+def search(sessions, query):
+    terms = query.lower().split()
+    if not terms:
+        for s in sessions:
+            s.why = ""
+        return list(sessions)
+    hits = []
+    for s in sessions:
+        n, s.why = s.score(terms)
+        if n:
+            hits.append((n, s))
+    return [s for _, s in sorted(hits, key=lambda h: (-h[0], -h[1].last))]
+
+
+def closest(sessions, query):
+    """Fix a half-remembered name: termy -> termnl."""
+    vocab = {os.path.basename(p).lower() for s in sessions for p in s.touched}
+    vocab |= {w for s in sessions for w in re.findall(r"[a-z0-9_-]{3,}", s.title.lower())}
+    out = []
+    for t in query.lower().split():
+        if search(sessions, t):
+            out.append(t)
+            continue
+        m = difflib.get_close_matches(t, sorted(vocab), 1, 0.6)
+        if not m:
+            return None
+        out.append(m[0])
+    fixed = " ".join(out)
+    return fixed if fixed != query.lower() and search(sessions, fixed) else None
+
+
+def search_or_fix(sessions, query):
+    hits = search(sessions, query)
+    if not hits and query and (alt := closest(sessions, query)):
+        return search(sessions, alt), alt
+    return hits, query
+
+
+def by_id(sessions, ref):
+    m = [s for s in sessions if s.id == ref] or [s for s in sessions if s.id.startswith(ref)]
+    if len(m) == 1:
+        return m[0]
+    die(f"{'no session' if not m else 'more than one session'} matches {ref!r}")
+
+
+# ---------- opening ----------
+
+def run(cmd, cwd, print_only=False):
+    line = f"cd {shlex.quote(str(cwd))} && {shlex.join(cmd)}"
+    if print_only:
+        print(line)
+        return
+    if not shutil.which(cmd[0]):
+        die(f"can't find `{cmd[0]}` on your PATH. The command is:\n  {line}")
+    print(line, file=sys.stderr)
+    sys.stdout.flush()
+    os.chdir(cwd)
+    os.execvp(cmd[0], cmd)
+
+
+def resume(s, opts, fork=False, print_only=False):
+    fork, print_only = fork or "--fork" in opts, print_only or "--print" in opts
+    cwd = Path(s.start) if s.start else HOME
+    if not cwd.is_dir():
+        print(f"{tilde(cwd)} no longer exists, so this opens in your current folder.", file=sys.stderr)
+        cwd = Path.cwd()
+    if not print_only:
+        if s.saved:
+            restore(s)
+        try:
+            age = time.time() - s.path.stat().st_mtime
+        except OSError:
+            age = 1e9
+        if age < 120 and not fork and not s.saved:
+            a = ask(f"This session changed {int(age)}s ago, so it may still be open in another terminal.\n"
+                    "Two terminals on one session can lose messages. [o]pen anyway, [f]ork a copy, [q]uit? ", "o")
+            if a.startswith("q"):
+                return
+            fork = a.startswith("f")
+    cmd = ["claude"]
+    if "--no-dirs" not in opts:
+        extra = [p for p, _ in s.edited.most_common() if not within(p, cwd) and os.path.isdir(p)][:4]
+        for p in extra:
+            cmd += ["--add-dir", p]
+    cmd += ["--resume", s.id] + (["--fork-session"] if fork else [])
+    run(cmd, cwd, print_only)
+
+
+def restore(s):
+    dest = PROJECTS / s.path.parent.name
+    dest.mkdir(parents=True, exist_ok=True)
+    if not (dest / s.path.name).exists():
+        shutil.copyfile(s.path, dest / s.path.name)
+        side = s.path.parent / s.id
+        if side.is_dir():
+            shutil.copytree(side, dest / s.id, dirs_exist_ok=True)
+        print("Restored this chat from your backup.", file=sys.stderr)
+
+
+# ---------- picker ----------
+
+def wrap(text, n):
+    out = []
+    for line in clean(text).expandtabs(4).splitlines():
+        out += textwrap.wrap(line, max(10, n)) or [""]
+    return out
+
+
+def details(s, n):
+    rows = [("b", s.title), ("", "")]
+    rows.append(("d", f"{dt.datetime.fromtimestamp(s.last):%a %b %d %H:%M}  ·  {s.turns} prompts"
+                 + ("  ·  compacted" if s.compacted else "") + ("  ·  from backup" if s.saved else "")))
+    rows.append(("d", f"started in {tilde(s.start) or '?'}"))
+    for p, _ in s.edited.most_common(4):
+        k = sum(1 for f in s.edits if within(f, p))
+        gone = "" if os.path.isdir(p) else "  (folder is gone)"
+        rows.append(("a", f"edited {k} file{'s' * (k != 1)} in {tilde(p)}{gone}"))
+        wip = uncommitted(p)
+        if wip:
+            rows.append(("w", f"  {wip} uncommitted file{'s' * (wip != 1)} there"))
+    if s.why:
+        rows.append(("d", f"matched: {s.why}"))
+    rows += [("d", s.id), ("", "")]
+    tail = collections.deque(messages(s.path), maxlen=6)
+    for role, t in tail:
+        rows.append(("a" if role == "user" else "d", {"user": "you", "assistant": "claude"}.get(role, role)))
+        rows += [("", x) for x in wrap(t, n)[:8]] + [("", "")]
+    return [(k, line) for k, t in rows for line in (wrap(t, n) or [""])]
+
+
+@functools.lru_cache(maxsize=None)
+def uncommitted(p):
+    out = git(p, "status", "--porcelain") if (Path(p) / ".git").exists() else None
+    return len(out.splitlines()) if out else 0
+
+
+def pick(sessions, query="", here=False):
+    """Returns (action, session) or None."""
+    locale.setlocale(locale.LC_ALL, "")
+    os.environ.setdefault("ESCDELAY", "25")
+    return curses.wrapper(_pick, sessions, query, here)
+
+
+def _pick(scr, sessions, query, here):
+    curses.raw()
+    try:
+        curses.curs_set(1)
+        curses.use_default_colors()
+        for i, c in enumerate((curses.COLOR_CYAN, curses.COLOR_YELLOW), 1):
+            curses.init_pair(i, c, -1)
+        cyan, yellow = curses.color_pair(1), curses.color_pair(2)
+    except curses.error:
+        cyan = yellow = 0
+    style = {"b": curses.A_BOLD, "d": curses.A_DIM, "a": cyan, "w": yellow, "": 0}
+    folder = os.getcwd()
+    pool_here = [s for s in sessions if s.works_on(folder)]
+    cur = top = 0
+    hits, used, dirty, cache = [], "", True, {}
+
+    def put(y, x, s, attr=0):
+        try:
+            scr.addstr(y, x, s, attr)
+        except curses.error:
+            pass                        # bottom-right cell, or a tiny window
+
+    while True:
+        if dirty:
+            hits, used = search_or_fix(pool_here if here else sessions, query)
+            cur = top = 0
+            dirty = False
+        h, w = scr.getmaxyx()
+        scr.erase()
+        split = w >= 100
+        lw = w // 2 if split else w
+        rows = max(1, (h - 3) // 2)
+        cur = max(0, min(cur, len(hits) - 1))
+        top = min(max(top, cur - rows + 1), cur)
+        scope = f"this folder ({tilde(folder)})" if here else "all folders"
+        info = f"{len(hits)} in {scope}" + (f"  ·  showing results for {used}" if used != query else "")
+        put(1, 0, fit(" " + info, w - 1), curses.A_DIM)
+        for i, s in enumerate(hits[top:top + rows]):
+            y, on = 2 + i * 2, top + i == cur
+            when = ago(s.last)
+            put(y, 0, ("▌" if on else " ") + " " + fit(s.title, lw - len(when) - 5) + " " + when,
+                curses.A_BOLD | cyan if on else 0)
+            sub = s.why or "  ".join(tilde(p) for p in s.folders()[:3])
+            put(y + 1, 0, ("▌" if on else " ") + " " + fit(sub, lw - 4), curses.A_DIM)
+        if not hits:
+            put(3, 2, "Nothing matches." + (" Tab searches all folders." if here else " Try fewer words."))
+        elif split:
+            s = hits[cur]
+            key = (s.id, lw, s.why)
+            if key not in cache:
+                cache[key] = details(s, w - lw - 4)
+            for y, (k, line) in enumerate(cache[key][:h - 3]):
+                put(2 + y, lw + 1, fit(line, w - lw - 2), style[k])
+        put(h - 1, 0, fit(" enter open   tab this folder/all   ^T read   ^F fork   ^Y print command   esc quit",
+                          w - 1), curses.A_DIM)
+        put(0, 0, " ❯ " + query, curses.A_BOLD)
+        try:
+            scr.move(0, min(w - 1, 3 + width(query)))
+            k = scr.get_wch()
+        except curses.error:
+            continue
+        if k in ("\x1b", "\x03", "\x04"):
+            return None
+        if k in ("\n", "\r", curses.KEY_ENTER, "\x06", "\x19"):
+            if hits:
+                return {"\x06": "fork", "\x19": "print"}.get(k, "open"), hits[cur]
+        elif k == "\x14":
+            if hits:
+                curses.def_prog_mode()
+                curses.endwin()
+                show(hits[cur])
+                curses.reset_prog_mode()
+                curses.raw()
+                scr.clear()
+        elif k == "\t":
+            here, dirty = not here, True
+        elif k in (curses.KEY_UP, "\x10"):
+            cur -= 1
+        elif k in (curses.KEY_DOWN, "\x0e"):
+            cur += 1
+        elif k == curses.KEY_PPAGE:
+            cur -= rows
+        elif k == curses.KEY_NPAGE:
+            cur += rows
+        elif k in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+            query, dirty = query[:-1], True
+        elif k == "\x17":
+            query, dirty = " ".join(query.split()[:-1]), True
+        elif k == "\x15":
+            query, dirty = "", True
+        elif isinstance(k, str) and k.isprintable():
+            query, dirty = query + k, True
+
+
+# ---------- commands ----------
+
+def print_list(hits, limit=20):
+    cols = shutil.get_terminal_size((100, 24)).columns
+    for s in hits[:limit]:
+        print(f"{ago(s.last):>8}  {s.id[:8]}  {fit(s.title, max(20, cols - 22)).rstrip()}")
+        print(f"{'':20}{s.why or '  '.join(tilde(p) for p in s.folders()[:3])}")
+    if len(hits) > limit:
+        print(f"{'':20}and {len(hits) - limit} more (-n {len(hits)} shows all)")
+
+
+def browse(query, opts, here=False):
+    sessions = load()
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return listing(query, sessions, here=here)
+    got = pick(sessions, query, here)
+    if got:
+        action, s = got
+        resume(s, opts, fork=action == "fork", print_only=action == "print")
+
+
+def listing(query, sessions=None, limit=20, here=False):
+    sessions = sessions or load()
+    if here:
+        sessions = [s for s in sessions if s.works_on(os.getcwd())]
+    hits, used = search_or_fix(sessions, query)
+    if used != query:
+        print(f"Nothing for {query!r}. Showing {used!r}.")
+    if not hits:
+        die("nothing matches")
+    print_list(hits, limit)
+
+
+def show(s):
+    names = {"user": "YOU", "assistant": "CLAUDE", "summary": "SUMMARY OF EARLIER MESSAGES"}
+    body = f"{s.title}\n{s.id}\nstarted in {tilde(s.start)}\n\n" + "\n\n".join(
+        f"── {names[r]} " + "─" * 30 + f"\n{clean(t)}" for r, t in messages(s.path))
+    if sys.stdout.isatty() and shutil.which("less"):
+        subprocess.run(["less", "+G"], input=body, text=True, errors="replace")
+    else:
+        print(body)
+
+
+def repos(depth=4):
+    out, stack = [], [(HOME, 0)]
+    while stack:
+        d, n = stack.pop()
+        try:
+            kids = [e for e in os.scandir(d) if e.is_dir(follow_symlinks=False)]
+        except OSError:
+            continue
+        if any(e.name == ".git" for e in kids):
+            out.append(Path(d))
+        if n < depth:
+            stack += [(e.path, n + 1) for e in kids if e.name[0] != "." and e.name not in SKIP_DIRS]
+    return sorted(out)
+
+
+def cloud_sessions():
+    """Web sessions that signed a commit with a Claude-Session link."""
+    found = {}
+    for r in repos():
+        log = git(r, "log", "--all", "--grep=Claude-Session:", "--format=%x1e%ct%x1f%s%x1f%B") or ""
+        for rec in log.split("\x1e")[1:]:
+            ts, subject, body = rec.split("\x1f", 2)
+            for line in body.splitlines():
+                m = CLOUD_ID.search(line) if line.startswith("Claude-Session:") else None
+                if m:
+                    c = found.setdefault((m.group(), str(r)), dict(n=0, last=0, first=""))
+                    c["n"] += 1
+                    c["last"] = max(c["last"], int(ts))
+                    c["first"] = one_line(subject)      # log is newest first, so this ends on the oldest
+    return sorted(((i, r, c) for (i, r), c in found.items()), key=lambda x: -x[2]["last"])
+
+
+def web(words, opts):
+    rows = [x for x in cloud_sessions()
+            if all(w in f"{x[0]} {x[1]} {x[2]['first']}".lower() for w in words.lower().split())]
+    if not rows:
+        die("no web sessions found in the commits of repos under your home folder. "
+            "If you have the link: recall teleport <link>")
+    for i, (sid, r, c) in enumerate(rows, 1):
+        print(f"{i:>3}  {ago(c['last']):>8}  {tilde(r)}  ·  {c['n']} commits  ·  {c['first']}")
+        print(f"{'':15}https://claude.ai/code/{sid}")
+    n = ask("\nNumber to pull into the terminal (enter to quit): ")
+    if n.isdigit() and 1 <= int(n) <= len(rows):
+        sid, r, _ = rows[int(n) - 1]
+        teleport(sid, opts, r)
+
+
+def read_teleports():
+    try:
+        d = json.loads(TELEPORTS.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def teleport(ref, opts, repo=None):
+    m = CLOUD_ID.search(ref)
+    if not m:
+        die("give me the web session's link or id, like session_01ABC...")
+    sid = m.group()
+    print_only = "--print" in opts
+    if not repo:
+        repo = next((r for i, r, _ in cloud_sessions() if i == sid), None)
+    if not repo and (git(".", "rev-parse", "--show-toplevel") or "") not in ("", str(HOME)):
+        repo = git(".", "rev-parse", "--show-toplevel")
+        print(f"No commit names this session, so I'm using the repo you're in: {tilde(repo)}", file=sys.stderr)
+    if not repo:
+        name = ask("Which GitHub repo is it for? (owner/name) ")
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", name) or name.split("/")[1] in (".", ".."):
+            die("run this from inside a clone of the session's repo")
+        repo = HOME / name.split("/")[1]
+        if repo.exists():
+            die(f"{tilde(repo)} already exists. cd into the right clone and run this again")
+        if not ask(f"Clone {name} into {tilde(repo)}? [y/N] ").startswith("y"):
+            return
+        if subprocess.run(["git", "clone", f"https://github.com/{name}", str(repo)]).returncode:
+            die("clone failed")
+    done = read_teleports()
+    if not print_only:
+        if sid in done:
+            when = dt.datetime.fromtimestamp(done[sid])
+            print(f"You already ran this on {when:%b %d at %H:%M}. If it worked, doing it again starts from the web\n"
+                  "version, without what you did in the terminal since. `recall here` in the repo finds that copy.")
+            if not ask("Pull a fresh copy anyway? [y/N] ").startswith("y"):
+                return
+        DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
+        TELEPORTS.write_text(json.dumps({**done, sid: time.time()}))
+        if uncommitted(str(repo)):
+            print(f"{tilde(repo)} has uncommitted changes. Claude will ask to stash them.", file=sys.stderr)
+    run(["claude", "--teleport", sid], repo, print_only)
+
+
+def retention():
+    try:
+        n = json.loads((CLAUDE / "settings.json").read_text()).get("cleanupPeriodDays")
+        return n if isinstance(n, (int, float)) and not isinstance(n, bool) else 30
+    except (OSError, ValueError, AttributeError):
+        return 30
+
+
+def check():
+    sessions = load()
+    seen, issues = set(), 0
+    print("Projects your sessions worked in\n")
+    for s in sessions:
+        for p in s.touched:
+            if p in seen or not os.path.isdir(p) or not (p in s.edited or (Path(p) / ".git").exists()):
+                continue
+            seen.add(p)
+            notes = []
+            if not (Path(p) / ".git").exists():
+                notes.append("not in git, so there's no history to go back to")
+            else:
+                if n := uncommitted(p):
+                    notes.append(f"{n} uncommitted file{'s' * (n != 1)}")
+                if not git(p, "remote"):
+                    notes.append("no remote, so it only exists on this machine")
+                elif ahead := git(p, "log", "--branches", "--not", "--remotes", "--format=%h"):
+                    notes.append(f"{len(ahead.splitlines())} unpushed commits")
+            issues += bool(notes)
+            print(f"  {'!' if notes else '✓'} {tilde(p)}" + (f"  {', '.join(notes)}" if notes else ""))
+    days = retention()
+    live = [s for s in sessions if not s.saved]
+    soon = [s for s in live if (time.time() - s.path.stat().st_mtime) / 86400 > days - 7]
+    print(f"\nChats\n\n  {len(live)} saved. Claude Code deletes them after {days:g} days without use.")
+    if soon:
+        print(f"  ! {len(soon)} will be deleted within a week:")
+        print_list(soon, 10)
+    n = len(list(BACKUP.glob("*/*.jsonl")))
+    print(f"  {n} backed up, automatic backup is {'on' if AUTO.exists() else 'off (recall backup on)'}.")
+    if seen and not issues:
+        print("\nAll your projects are committed and pushed.")
+
+
+def backup(quiet=False):
+    n = 0
+    for f in PROJECTS.rglob("*"):
+        if f.is_symlink() or not f.is_file():
+            continue
+        rel = f.relative_to(PROJECTS)
+        # only transcripts and the files stored beside them, not a project's memory folder
+        if len(rel.parts) < 2 or (f.suffix != ".jsonl" and rel.parts[1] == "memory"):
+            continue
+        dest = BACKUP / rel
+        try:
+            a = f.stat()
+            if dest.exists():
+                b = dest.stat()
+                if (a.st_size, a.st_mtime_ns) == (b.st_size, b.st_mtime_ns):
+                    continue
+            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tmp = dest.with_name(dest.name + ".tmp")
+            shutil.copy2(f, tmp)
+            os.replace(tmp, dest)
+            n += 1
+        except OSError as e:
+            print(f"recall: couldn't back up {rel}: {e}", file=sys.stderr)
+    if not quiet:
+        print(f"Backed up {n} new or changed files to {tilde(BACKUP)}")
+
+
+def backup_cmd(arg):
+    DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if arg == "on":
+        AUTO.touch()
+        backup()
+        print("From now on, recall updates the backup every time you run it.")
+    elif arg == "off":
+        AUTO.unlink(missing_ok=True)
+        print(f"Automatic backup is off. Existing copies stay in {tilde(BACKUP)}")
+    elif arg:
+        die("use: recall backup [on|off]")
+    else:
+        backup()
+
+
+def install():
+    dest = HOME / ".local/bin/recall"
+    me = Path(__file__).resolve()
+    if dest.exists() and dest.resolve() != me and "Claude Code session" not in dest.read_text(errors="replace")[:300]:
+        die(f"{tilde(dest)} is a different program. Rename one of them first")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.resolve() != me:
+        shutil.copyfile(me, dest)
+    dest.chmod(0o755)
+    print(f"Installed to {tilde(dest)}")
+    if str(dest.parent) not in os.environ.get("PATH", "").split(":"):
+        print("That folder isn't on your PATH yet. Run the line for your shell, then open a new terminal:\n"
+              "  fish:  fish_add_path ~/.local/bin\n"
+              "  zsh:   echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.zshrc\n"
+              "  bash:  echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.bashrc")
+    elif (other := shutil.which("recall")) and Path(other).resolve() != dest.resolve():
+        print(f"Another `recall` comes first on your PATH: {other}")
+
+
+def main():
+    args = sys.argv[1:]
+    known = {"--fork", "--print", "--no-dirs"}
+    opts = {a for a in args if a in known}
+    args = [a for a in args if a not in known]
+    limit = 20
+    if "-n" in args:
+        i = args.index("-n")
+        if i + 1 >= len(args) or not args[i + 1].isdigit():
+            die("-n needs a number")
+        limit = int(args[i + 1])
+        del args[i:i + 2]
+    if any(a in ("-h", "--help") for a in args) or args == ["help"]:
+        print(__doc__.strip())
+        return
+    if args == ["--version"]:
+        print(f"recall {VERSION}")
+        return
+    if bad := [a for a in args if a.startswith("--")]:
+        die(f"unknown option {bad[0]} (see recall --help)")
+    cmd, rest = (args[0], args[1:]) if args else ("", [])
+    words = " ".join(rest)
+    if cmd == "here":
+        browse(words, opts, here=True)
+    elif cmd == "last" and not rest:
+        resume(load()[0], opts)
+    elif cmd == "list":
+        listing(words, limit=limit)
+    elif cmd in ("show", "open") and len(rest) == 1:
+        s = by_id(load(), rest[0])
+        show(s) if cmd == "show" else resume(s, opts)
+    elif cmd == "web":
+        web(words, opts)
+    elif cmd == "teleport" and len(rest) == 1:
+        teleport(rest[0], opts)
+    elif cmd == "check" and not rest:
+        check()
+    elif cmd == "backup" and len(rest) < 2:
+        backup_cmd(words)
+    elif cmd == "install" and not rest:
+        install()
+    elif len(args) == 1 and "claude.ai/code/" in cmd or CLOUD_ID.fullmatch(cmd):
+        teleport(cmd, opts)
+    elif len(args) == 1 and re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f-]{27})?", cmd):
+        resume(by_id(load(), cmd), opts)
+    else:
+        browse(" ".join(args), opts)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
